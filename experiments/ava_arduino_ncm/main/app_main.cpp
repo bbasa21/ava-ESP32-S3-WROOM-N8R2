@@ -110,7 +110,7 @@ bool start_usb_netif()
     ESP_ERROR_CHECK(esp_netif_attach(s_usb_netif, &s_usb_driver_base));
     ESP_ERROR_CHECK(esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(NCM_MAC)));
     ESP_ERROR_CHECK(esp_netif_set_ip_info(s_usb_netif, &s_usb_ip));
-    ESP_ERROR_CHECK(esp_netif_set_up(s_usb_netif));
+    // ESP_NETIF_FLAG_AUTOUP starts the interface when attached; IDF 5.5 has no set_up API.
     ESP_ERROR_CHECK(esp_netif_dhcps_start(s_usb_netif));
 
     // NAPT is enabled on the downstream USB interface (not the Wi-Fi STA).
