@@ -62,9 +62,34 @@ bool validHex(const String& s,size_t n){if(s.length()!=n)return false;for(char c
 bool validVersion(const String& s){if(s.length()<5||s.length()>32)return false;int dots=0;bool digit=false;for(char c:s){if(c=='.'){if(!digit)return false;++dots;digit=false;}else if(isdigit((unsigned char)c))digit=true;else return false;}return dots==2&&digit;}
 String hexHash(const uint8_t* d){const char* h="0123456789abcdef";String s;s.reserve(64);for(int i=0;i<32;i++){s+=h[d[i]>>4];s+=h[d[i]&15];}return s;}
 bool partitionHash(const esp_partition_t* p,size_t n,String& out){
- if(!p||!n||n>p->size)return false;uint8_t b[CHUNK],d[32];mbedtls_sha256_context c;mbedtls_sha256_init(&c);mbedtls_sha256_starts(&c,0);
- for(size_t off=0;off<n;){size_t z=min(sizeof(b),n-off);if(esp_partition_read(p,off,b,z)!=ESP_OK){mbedtls_sha256_free(&c);return false;}mbedtls_sha256_update(&c,b,z);off+=z;}
- mbedtls_sha256_finish(&c,d);mbedtls_sha256_free(&c);out=hexHash(d);return true;
+ if(!p||!n||n>p->size)return false;
+ uint8_t b[CHUNK],d[32];
+ mbedtls_sha256_context c;
+ mbedtls_sha256_init(&c);
+ if(mbedtls_sha256_starts(&c,0)!=0){
+  mbedtls_sha256_free(&c);
+  return false;
+ }
+ for(size_t off=0;off<n;){
+  size_t z=min(sizeof(b),n-off);
+  if(esp_partition_read(p,off,b,z)!=ESP_OK){
+   mbedtls_sha256_free(&c);
+   return false;
+  }
+  if(mbedtls_sha256_update(&c,b,z)!=0){
+   mbedtls_sha256_free(&c);
+   return false;
+  }
+  off+=z;
+  vTaskDelay(1);
+ }
+ if(mbedtls_sha256_finish(&c,d)!=0){
+  mbedtls_sha256_free(&c);
+  return false;
+ }
+ mbedtls_sha256_free(&c);
+ out=hexHash(d);
+ return true;
 }
 void fail(const char* why){Serial.printf("[OTA2] ERROR: %s\n",why);avaOTAUISetStatus(AVA_OTA_UI_ERROR);delay(1500);avaOTAUIEnd();}
 void installer(void*){
@@ -77,20 +102,40 @@ void installer(void*){
  int code=http.GET(),length=http.getSize();if(code!=HTTP_CODE_OK||length<=0){http.end();fail("Invalid firmware HTTP response/length.");busy=false;vTaskDelete(nullptr);return;}
  const esp_partition_t* target=esp_ota_get_next_update_partition(nullptr);
  if(!target||(size_t)length>target->size){http.end();fail("OTA partition unavailable or image too large.");busy=false;vTaskDelete(nullptr);return;}
- esp_ota_handle_t handle=0;esp_err_t err=esp_ota_begin(target,(size_t)length,&handle);
+ esp_ota_handle_t handle=0;esp_err_t err=esp_ota_begin(target,OTA_WITH_SEQUENTIAL_WRITES,&handle);
  if(err!=ESP_OK){http.end();fail("esp_ota_begin failed.");busy=false;vTaskDelete(nullptr);return;}
  WiFiClient* stream=http.getStreamPtr();static uint8_t b[CHUNK];uint8_t digest[32];size_t done=0;uint32_t last=millis();bool ok=stream!=nullptr;
- mbedtls_sha256_context sha;mbedtls_sha256_init(&sha);mbedtls_sha256_starts(&sha,0);
+ mbedtls_sha256_context sha;
+ mbedtls_sha256_init(&sha);
+ if(mbedtls_sha256_starts(&sha,0)!=0){
+  mbedtls_sha256_free(&sha);
+  http.end();
+  esp_ota_abort(handle);
+  fail("SHA-256 initialization failed.");
+  busy=false;
+  vTaskDelete(nullptr);
+  return;
+ }
  while(ok&&done<(size_t)length){
   size_t a=stream->available();if(!a){if(!stream->connected()||millis()-last>20000){ok=false;break;}vTaskDelay(1);continue;}
-  size_t want=min(sizeof(b),(size_t)length-done);want=min(want,a);int got=stream->read(b,want);if(got<=0)continue;last=millis();
-  if(esp_ota_write(handle,b,(size_t)got)!=ESP_OK){ok=false;break;}mbedtls_sha256_update(&sha,b,(size_t)got);done+=(size_t)got;avaOTAUISetProgress((int)(done*100ULL/(size_t)length));
+  size_t want=min(sizeof(b),(size_t)length-done);want=min(want,a);int got=stream->read(b,want);
+  if(got<=0){
+   if(!stream->connected()||millis()-last>20000){ok=false;break;}
+   vTaskDelay(1);
+   continue;
+  }
+  last=millis();
+  if(esp_ota_write(handle,b,(size_t)got)!=ESP_OK){ok=false;break;}
+  if(mbedtls_sha256_update(&sha,b,(size_t)got)!=0){ok=false;break;}
+  done+=(size_t)got;avaOTAUISetProgress((int)(done*100ULL/(size_t)length));
   // Let IDLE0 run while the network stream continuously has data; otherwise
   // this pinned installer task can starve the core-0 idle task and trip TWDT.
   vTaskDelay(1);
  }
- mbedtls_sha256_finish(&sha,digest);mbedtls_sha256_free(&sha);http.end();
- if(!ok||done!=(size_t)length||hexHash(digest)!=expected){esp_ota_abort(handle);fail("Download incomplete or SHA-256 mismatch.");busy=false;vTaskDelete(nullptr);return;}
+ int shaFinishResult=mbedtls_sha256_finish(&sha,digest);
+ mbedtls_sha256_free(&sha);
+ http.end();
+ if(!ok||done!=(size_t)length||shaFinishResult!=0||hexHash(digest)!=expected){esp_ota_abort(handle);fail("Download incomplete or SHA-256 mismatch.");busy=false;vTaskDelete(nullptr);return;}
  avaOTAUISetStatus(AVA_OTA_UI_VERIFYING);err=esp_ota_end(handle);
  if(err!=ESP_OK){fail("ESP image validation failed.");busy=false;vTaskDelete(nullptr);return;}
  String flash;if(!partitionHash(target,done,flash)||flash!=expected){fail("Flash readback verification failed.");busy=false;vTaskDelete(nullptr);return;}
