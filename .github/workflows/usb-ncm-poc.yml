@@ -1,4 +1,4 @@
-name: AVA USB NCM Proof of Concept
+name: AVA USB NCM and UART Console Validation
 
 on:
   push:
@@ -6,6 +6,11 @@ on:
       - feature/usb-ncm-tethering
     paths:
       - "experiments/usb_ncm_bridge/**"
+      - "platformio.ini"
+      - "src/**"
+      - "include/**"
+      - "lib/**"
+      - "docs/USB_NCM_TETHERING.md"
       - ".github/workflows/usb-ncm-poc.yml"
   workflow_dispatch:
 
@@ -13,7 +18,7 @@ permissions:
   contents: read
 
 jobs:
-  build-esp32s3:
+  build-esp32s3-ncm:
     name: Build isolated ESP32-S3 NCM bridge
     runs-on: ubuntu-latest
     steps:
@@ -27,3 +32,21 @@ jobs:
           target: esp32s3
           path: experiments/usb_ncm_bridge
           command: idf.py build
+
+  build-ava-uart-console:
+    name: Build AVA with UART0 console target
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade platformio
+
+      - name: Build isolated UART console environment
+        run: pio run -e ava_uart_console_test
