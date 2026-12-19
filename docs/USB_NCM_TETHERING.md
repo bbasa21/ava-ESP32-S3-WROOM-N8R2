@@ -1,6 +1,6 @@
 # AVA USB NCM Tethering — implementation notes
 
-Status: isolated UART-console build target added; NCM bridge remains a standalone build-only proof of concept. No hardware firmware has been flashed.
+Status: all three CI build jobs passed in workflow run #12, including the Arduino + TinyUSB NCM integration harness. The full AVA application is not yet integrated, and no hardware firmware has been flashed.
 
 ## Goal
 
@@ -49,12 +49,13 @@ The repository's isolated `experiments/usb_ncm_bridge` project is still a standa
 
 ## Remaining integration work
 
-1. Build `ava_uart_console_test` in CI and confirm the Arduino core's UART0 mapping for this board definition.
-2. Integrate `esp_tinyusb` NCM with the existing Arduino application, or create a separate Arduino-as-an-ESP-IDF-component experiment if PlatformIO's current Arduino environment cannot host the NCM component safely.
-3. Preserve the existing `ava_wifi` NVS credentials and Wi-Fi reconnect behavior.
-4. Ensure Wi-Fi packet forwarding does not interfere with OTA3 HTTP/TLS traffic, Bluetooth, or weather requests.
-5. Add Windows 11 host checks for NCM enumeration, DHCP/IP assignment, DNS, and internet reachability.
-6. Verify the exact board schematic's two VBUS power paths before instructing the owner to keep both cables connected simultaneously.
+1. Move the full AVA source tree and its Arduino services into the validated ESP-IDF + Arduino component build, while keeping the current PlatformIO production environment untouched.
+2. Reconcile startup ownership: initialize Arduino, ESP-NETIF, event loop, TinyUSB, Wi-Fi STA, and the USB NCM netif exactly once.
+3. Review USB RX/TX buffer ownership and lifetime, DHCP/DNS behavior, default routing, IPv4 forwarding, and NAPT before hardware testing.
+4. Preserve the existing `ava_wifi` NVS credentials and Wi-Fi reconnect behavior.
+5. Verify that forwarding does not interfere with OTA3 HTTP/TLS traffic, Bluetooth, weather requests, or the existing network lock.
+6. Add Windows 11 host checks for NCM enumeration, DHCP/IP assignment, DNS, and internet reachability.
+7. Verify the exact board schematic's two VBUS power paths before instructing the owner to keep both cables connected simultaneously.
 
 ## Safety gates
 
@@ -72,6 +73,6 @@ It pulls in Arduino-ESP32 as an ESP-IDF component alongside `esp_tinyusb`, calls
 
 The experiment intentionally does not yet compile or replace `src/main.cpp`; it is a framework-integration harness, not a complete AVA firmware image. The separate `ava_uart_console_test` PlatformIO environment remains the candidate for moving `Serial` to CH343/UART0.
 
-CI now includes a dedicated ESP-IDF 5.5.2 / ESP32-S3 build job for this harness. A successful build will prove component/runtime compatibility only; hardware enumeration, Wi-Fi-to-USB packet forwarding, Windows DHCP, and full AVA coexistence still require separate validation.
+CI run #12 (`7b0f39e`) successfully built all three targets: the isolated UART console, the standalone ESP-IDF NCM bridge, and this Arduino + TinyUSB NCM harness. This proves compile-time component/runtime compatibility only; hardware enumeration, Wi-Fi-to-USB packet forwarding, Windows DHCP, and full AVA coexistence still require separate validation.
 
 Important follow-up before integrating the full application: validate that the Wi-Fi RX callback used by the NCM bridge does not starve the existing Arduino/LwIP sockets used by weather and OTA3. OTA3's signed update code and network lock must remain unchanged.
