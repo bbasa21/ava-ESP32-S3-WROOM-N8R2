@@ -11,6 +11,7 @@
 #include <WiFi.h>
 
 #include <esp_err.h>
+#include <esp_mac.h>
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_private/wifi.h>
@@ -119,7 +120,7 @@ extern "C" void app_main(void)
 
     // Use a locally administered unicast MAC distinct from the Wi-Fi STA MAC.
     uint8_t sta_mac[6] = {};
-    ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, sta_mac));
+    ESP_ERROR_CHECK(esp_read_mac(sta_mac, ESP_MAC_WIFI_STA));
     memcpy(net_cfg.mac_addr, sta_mac, sizeof(sta_mac));
     net_cfg.mac_addr[0] = static_cast<uint8_t>((net_cfg.mac_addr[0] | 0x02) & 0xFE);
     net_cfg.mac_addr[5] ^= 0x01;
