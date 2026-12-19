@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.3"
+  espressif/arduino-esp32: "~3.3.0"
+  espressif/esp_tinyusb: "~3.0.0"
