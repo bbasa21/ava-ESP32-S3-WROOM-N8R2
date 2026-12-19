@@ -6,6 +6,7 @@ on:
       - feature/usb-ncm-tethering
     paths:
       - "experiments/usb_ncm_bridge/**"
+      - "experiments/ava_arduino_ncm/**"
       - "platformio.ini"
       - "src/**"
       - "include/**"
@@ -50,3 +51,18 @@ jobs:
 
       - name: Build isolated UART console environment
         run: pio run -e ava_uart_console_test
+
+  build-arduino-ncm-integration:
+    name: Build Arduino runtime with USB NCM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Arduino + TinyUSB NCM integration harness
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.2
+          target: esp32s3
+          path: experiments/ava_arduino_ncm
+          command: idf.py build
