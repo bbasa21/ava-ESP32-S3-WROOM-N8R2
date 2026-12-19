@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <string.h>
+#include <stdlib.h>
 #include <Preferences.h>
 #include <WiFi.h>
 
@@ -38,8 +39,22 @@ esp_err_t usb_netif_transmit(void *, void *buffer, size_t len)
     if (buffer == nullptr || len == 0 || len > UINT16_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    return tinyusb_net_send_sync(buffer, static_cast<uint16_t>(len),
-                                 nullptr, pdMS_TO_TICKS(1000));
+    // TinyUSB's "sync" API only queues tud_network_xmit(); the USB host
+    // may request the payload later. Never hand it an lwIP-owned buffer.
+    // Give TinyUSB a private copy and release it from free_tx_buffer after
+    // tud_network_xmit_cb() has copied the frame into its USB transfer buffer.
+    void *owned = malloc(len);
+    if (owned == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(owned, buffer, len);
+
+    const esp_err_t err = tinyusb_net_send_async(
+        owned, static_cast<uint16_t>(len), owned);
+    if (err != ESP_OK) {
+        free(owned);
+    }
+    return err;
 }
 
 void usb_netif_free_rx(void *, void *)
@@ -70,9 +85,11 @@ esp_err_t usb_to_lwip(void *buffer, uint16_t len, void *)
     return esp_netif_receive(s_usb_netif, buffer, len, nullptr);
 }
 
-void tinyusb_tx_buffer_free(void *, void *)
+void tinyusb_tx_buffer_free(void *token, void *)
 {
-    // usb_netif_transmit passes nullptr as the completion cookie.
+    // Called after TinyUSB has copied the queued frame into its USB TX buffer,
+    // or when an asynchronous send is dropped before transmission.
+    free(token);
 }
 
 bool start_usb_netif()
