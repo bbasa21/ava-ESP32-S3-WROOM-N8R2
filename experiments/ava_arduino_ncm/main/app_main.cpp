@@ -1,9 +1,12 @@
 /*
- * AVA Arduino + USB NCM integration harness.
+ * AVA USB NCM router harness.
  *
- * This experiment validates that the Arduino-ESP32 runtime, Arduino Wi-Fi
- * manager APIs, and Espressif TinyUSB NCM can coexist in one ESP-IDF app.
- * It deliberately does not compile or replace the full AVA application yet.
+ * USB NCM is exposed as a real esp-netif/LwIP interface. Windows receives
+ * DHCP configuration from AVA; LwIP forwards and NAPT-translates USB-host
+ * traffic through AVA's existing Wi-Fi STA connection.
+ *
+ * This remains an isolated IDF+Arduino integration target. It does not yet
+ * replace the production PlatformIO application or touch stored credentials.
  */
 
 #include <Arduino.h>
@@ -14,68 +17,111 @@
 #include <esp_err.h>
 #include <esp_event.h>
 #include <esp_log.h>
-#include <esp_private/wifi.h>
+#include <esp_netif.h>
 #include <esp_wifi.h>
+#include <lwip/ip4_addr.h>
 
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_net.h"
 
 namespace {
-constexpr char TAG[] = "AVA_ARDUINO_NCM";
-bool s_wifi_connected = false;
+constexpr char TAG[] = "AVA_USB_NCM";
+constexpr uint8_t NCM_MAC[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01};
 
-esp_err_t usb_to_wifi(void *buffer, uint16_t len, void *ctx)
+esp_netif_t *s_usb_netif = nullptr;
+esp_netif_driver_base_t s_usb_driver_base = {};
+esp_netif_ip_info_t s_usb_ip = {};
+
+esp_err_t usb_netif_transmit(void *, void *buffer, size_t len)
 {
-    if (!s_wifi_connected) {
+    if (buffer == nullptr || len == 0 || len > UINT16_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return tinyusb_net_send_sync(buffer, static_cast<uint16_t>(len),
+                                 nullptr, pdMS_TO_TICKS(1000));
+}
+
+void usb_netif_free_rx(void *, void *)
+{
+    // TinyUSB owns USB OUT buffers; esp-netif must not free them.
+}
+
+esp_err_t usb_netif_post_attach(esp_netif_t *netif, esp_netif_iodriver_handle handle)
+{
+    auto *base = static_cast<esp_netif_driver_base_t *>(handle);
+    base->netif = netif;
+
+    const esp_netif_driver_ifconfig_t driver_cfg = {
+        .handle = nullptr,
+        .transmit = usb_netif_transmit,
+        .transmit_wrap = nullptr,
+        .driver_free_rx_buffer = usb_netif_free_rx,
+        .driver_set_mac_filter = nullptr,
+    };
+    return esp_netif_set_driver_config(netif, &driver_cfg);
+}
+
+esp_err_t usb_to_lwip(void *buffer, uint16_t len, void *)
+{
+    if (s_usb_netif == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_wifi_internal_tx(WIFI_IF_STA, buffer, len);
+    return esp_netif_receive(s_usb_netif, buffer, len, nullptr);
 }
 
-void wifi_rx_buffer_free(void *buffer, void *ctx)
+void tinyusb_tx_buffer_free(void *, void *)
 {
-    esp_wifi_internal_free_rx_buffer(buffer);
+    // usb_netif_transmit passes nullptr as the completion cookie.
 }
 
-esp_err_t wifi_to_usb(void *buffer, uint16_t len, void *eb)
+bool start_usb_netif()
 {
-    const esp_err_t err = tinyusb_net_send_sync(buffer, len, eb, portMAX_DELAY);
-    if (err != ESP_OK) {
-        esp_wifi_internal_free_rx_buffer(eb);
+    IP4_ADDR(reinterpret_cast<ip4_addr_t *>(&s_usb_ip.ip), 192, 168, 7, 1);
+    IP4_ADDR(reinterpret_cast<ip4_addr_t *>(&s_usb_ip.gw), 192, 168, 7, 1);
+    IP4_ADDR(reinterpret_cast<ip4_addr_t *>(&s_usb_ip.netmask), 255, 255, 255, 0);
+
+    static const esp_netif_inherent_config_t base_cfg = {
+        .flags = static_cast<esp_netif_flags_t>(ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP),
+        .mac = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01},
+        .ip_info = &s_usb_ip,
+        .get_ip_event = 0,
+        .lost_ip_event = 0,
+        .if_key = "AVA_USB_NCM",
+        .if_desc = "ava-usb",
+        .route_prio = 10,
+        .bridge_info = nullptr,
+    };
+    const esp_netif_config_t netif_cfg = {
+        .base = &base_cfg,
+        .driver = nullptr,
+        .stack = ESP_NETIF_NETSTACK_DEFAULT_ETH,
+    };
+
+    s_usb_driver_base.post_attach = usb_netif_post_attach;
+    s_usb_driver_base.netif = nullptr;
+
+    s_usb_netif = esp_netif_new(&netif_cfg);
+    if (s_usb_netif == nullptr) {
+        ESP_LOGE(TAG, "esp_netif_new failed");
+        return false;
     }
-    return err;
-}
 
-void set_ncm_link(bool up)
-{
-    tud_network_link_state(0, up);
-}
+    ESP_ERROR_CHECK(esp_netif_attach(s_usb_netif, &s_usb_driver_base));
+    ESP_ERROR_CHECK(esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(NCM_MAC)));
+    ESP_ERROR_CHECK(esp_netif_set_ip_info(s_usb_netif, &s_usb_ip));
+    ESP_ERROR_CHECK(esp_netif_set_up(s_usb_netif));
+    ESP_ERROR_CHECK(esp_netif_dhcps_start(s_usb_netif));
 
-void on_wifi_event(arduino_event_t *event)
-{
-    if (event == nullptr) {
-        return;
+    // NAPT is enabled on the downstream USB interface (not the Wi-Fi STA).
+    const esp_err_t napt_err = esp_netif_napt_enable(s_usb_netif);
+    if (napt_err != ESP_OK) {
+        ESP_LOGE(TAG, "NAPT enable failed: %s", esp_err_to_name(napt_err));
+        return false;
     }
 
-    switch (event->event_id) {
-    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
-        ESP_LOGI(TAG, "Wi-Fi STA connected; enabling NCM link");
-        s_wifi_connected = true;
-        ESP_ERROR_CHECK(esp_wifi_internal_reg_rxcb(WIFI_IF_STA, wifi_to_usb));
-        set_ncm_link(true);
-        break;
-
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-        ESP_LOGW(TAG, "Wi-Fi STA disconnected; disabling NCM link");
-        s_wifi_connected = false;
-        (void)esp_wifi_internal_reg_rxcb(WIFI_IF_STA, nullptr);
-        set_ncm_link(false);
-        break;
-
-    default:
-        break;
-    }
+    ESP_LOGI(TAG, "USB NCM router ready: host gateway 192.168.7.1/24");
+    return true;
 }
 
 bool load_saved_wifi(char *ssid, size_t ssid_size,
@@ -101,34 +147,47 @@ bool load_saved_wifi(char *ssid, size_t ssid_size,
     strlcpy(password, saved_password.c_str(), password_size);
     return true;
 }
+
+void on_wifi_event(arduino_event_t *event)
+{
+    if (event == nullptr) return;
+
+    if (event->event_id == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+        ESP_LOGI(TAG, "Wi-Fi STA has upstream IP; USB host can route to internet");
+    } else if (event->event_id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        ESP_LOGW(TAG, "Wi-Fi STA disconnected; USB link remains local, internet pauses");
+    }
+}
 } // namespace
 
 extern "C" void app_main(void)
 {
-    // Arduino is an ESP-IDF component here; do not let it auto-create app_main.
     initArduino();
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     ESP_LOGI(TAG, "Installing native USB NCM device");
     const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
 
     tinyusb_net_config_t net_cfg = {
-        .on_recv_callback = usb_to_wifi,
-        .free_tx_buffer = wifi_rx_buffer_free,
+        .on_recv_callback = usb_to_lwip,
+        .free_tx_buffer = tinyusb_tx_buffer_free,
         .user_context = nullptr,
     };
-
-    // Use a locally administered unicast MAC distinct from the Wi-Fi STA MAC.
-    const uint8_t ncm_mac[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01};
-    memcpy(net_cfg.mac_addr, ncm_mac, sizeof(ncm_mac));
-
+    memcpy(net_cfg.mac_addr, NCM_MAC, sizeof(NCM_MAC));
     ESP_ERROR_CHECK(tinyusb_net_init(&net_cfg));
-    set_ncm_link(false);
+
+    if (!start_usb_netif()) {
+        ESP_LOGE(TAG, "USB NCM network interface startup failed");
+        return;
+    }
 
     char ssid[33] = {};
     char password[65] = {};
     if (!load_saved_wifi(ssid, sizeof(ssid), password, sizeof(password))) {
-        ESP_LOGE(TAG, "NCM enumerates, but Wi-Fi is not started without saved credentials");
+        ESP_LOGE(TAG, "USB host LAN is up, but upstream Wi-Fi credentials are unavailable");
         return;
     }
 
@@ -139,7 +198,7 @@ extern "C" void app_main(void)
     WiFi.persistent(false);
     WiFi.begin(ssid, password);
 
-    ESP_LOGI(TAG, "Arduino Wi-Fi STA started; waiting for connection");
+    ESP_LOGI(TAG, "Router active; waiting for saved Wi-Fi STA connection");
     for (;;) {
         delay(1000);
     }
