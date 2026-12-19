@@ -57,9 +57,11 @@ esp_err_t usb_netif_transmit(void *, void *buffer, size_t len)
     return err;
 }
 
-void usb_netif_free_rx(void *, void *)
+void usb_netif_free_rx(void *, void *buffer)
 {
-    // TinyUSB owns USB OUT buffers; esp-netif must not free them.
+    // ethernetif_input() wraps this buffer in a custom pbuf. It is released
+    // only when lwIP finishes processing the packet.
+    free(buffer);
 }
 
 esp_err_t usb_netif_post_attach(esp_netif_t *netif, esp_netif_iodriver_handle handle)
@@ -79,10 +81,22 @@ esp_err_t usb_netif_post_attach(esp_netif_t *netif, esp_netif_iodriver_handle ha
 
 esp_err_t usb_to_lwip(void *buffer, uint16_t len, void *)
 {
-    if (s_usb_netif == nullptr) {
+    if (s_usb_netif == nullptr || buffer == nullptr || len == 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_netif_receive(s_usb_netif, buffer, len, nullptr);
+
+    // TinyUSB renews/reuses its USB OUT packet buffer immediately after this
+    // callback returns. ESP-IDF ethernetif_input() wraps the supplied buffer
+    // in a custom pbuf without copying it, so pass lwIP an owned copy.
+    void *owned = malloc(len);
+    if (owned == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(owned, buffer, len);
+
+    // driver_free_rx_buffer releases this copy when lwIP frees its custom pbuf,
+    // including the error paths inside ethernetif_input().
+    return esp_netif_receive(s_usb_netif, owned, len, nullptr);
 }
 
 void tinyusb_tx_buffer_free(void *token, void *)
