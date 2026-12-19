@@ -21,6 +21,7 @@
 #include <esp_netif.h>
 #include <esp_wifi.h>
 #include <lwip/ip4_addr.h>
+#include <dhcpserver/dhcpserver.h>
 
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -179,12 +180,69 @@ bool load_saved_wifi(char *ssid, size_t ssid_size,
     return true;
 }
 
+bool refresh_usb_dhcp_dns()
+{
+    if (s_usb_netif == nullptr) {
+        return false;
+    }
+
+    // Use the DNS server learned by the Wi-Fi STA. If the upstream DHCP lease
+    // did not provide one, use the upstream gateway as its usual DNS forwarder.
+    IPAddress upstream_dns = WiFi.dnsIP(0);
+    if (upstream_dns == IPAddress(0, 0, 0, 0)) {
+        upstream_dns = WiFi.gatewayIP();
+    }
+    if (upstream_dns == IPAddress(0, 0, 0, 0)) {
+        ESP_LOGW(TAG, "No upstream DNS address yet; keeping current USB DHCP DNS");
+        return false;
+    }
+
+    esp_err_t err = esp_netif_dhcps_stop(s_usb_netif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_LOGE(TAG, "Cannot stop USB DHCP server for DNS update: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    esp_netif_dns_info_t dns = {};
+    dns.ip.type = IPADDR_TYPE_V4;
+    IP4_ADDR(&dns.ip.u_addr.ip4, upstream_dns[0], upstream_dns[1],
+             upstream_dns[2], upstream_dns[3]);
+
+    err = esp_netif_set_dns_info(s_usb_netif, ESP_NETIF_DNS_MAIN, &dns);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot set USB DHCP upstream DNS: %s", esp_err_to_name(err));
+        esp_netif_dhcps_start(s_usb_netif);
+        return false;
+    }
+
+    dhcps_offer_t offer_dns = OFFER_DNS;
+    err = esp_netif_dhcps_option(s_usb_netif, ESP_NETIF_OP_SET,
+                                 ESP_NETIF_DOMAIN_NAME_SERVER,
+                                 &offer_dns, sizeof(offer_dns));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot enable DNS option in USB DHCP: %s", esp_err_to_name(err));
+        esp_netif_dhcps_start(s_usb_netif);
+        return false;
+    }
+
+    err = esp_netif_dhcps_start(s_usb_netif);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot restart USB DHCP server: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    ESP_LOGI(TAG, "USB DHCP DNS updated from upstream: %u.%u.%u.%u",
+             upstream_dns[0], upstream_dns[1], upstream_dns[2], upstream_dns[3]);
+    return true;
+}
+
 void on_wifi_event(arduino_event_t *event)
 {
     if (event == nullptr) return;
 
     if (event->event_id == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-        ESP_LOGI(TAG, "Wi-Fi STA has upstream IP; USB host can route to internet");
+        ESP_LOGI(TAG, "Wi-Fi STA has upstream IP; configuring USB DHCP DNS");
+        refresh_usb_dhcp_dns();
     } else if (event->event_id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
         ESP_LOGW(TAG, "Wi-Fi STA disconnected; USB link remains local, internet pauses");
     }
