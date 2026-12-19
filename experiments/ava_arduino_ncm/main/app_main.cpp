@@ -7,11 +7,11 @@
  */
 
 #include <Arduino.h>
+#include <string.h>
 #include <Preferences.h>
 #include <WiFi.h>
 
 #include <esp_err.h>
-#include <esp_mac.h>
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_private/wifi.h>
@@ -119,11 +119,8 @@ extern "C" void app_main(void)
     };
 
     // Use a locally administered unicast MAC distinct from the Wi-Fi STA MAC.
-    uint8_t sta_mac[6] = {};
-    ESP_ERROR_CHECK(esp_read_mac(sta_mac, ESP_MAC_WIFI_STA));
-    memcpy(net_cfg.mac_addr, sta_mac, sizeof(sta_mac));
-    net_cfg.mac_addr[0] = static_cast<uint8_t>((net_cfg.mac_addr[0] | 0x02) & 0xFE);
-    net_cfg.mac_addr[5] ^= 0x01;
+    const uint8_t ncm_mac[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01};
+    memcpy(net_cfg.mac_addr, ncm_mac, sizeof(ncm_mac));
 
     ESP_ERROR_CHECK(tinyusb_net_init(&net_cfg));
     set_ncm_link(false);
