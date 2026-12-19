@@ -63,3 +63,15 @@ The repository's isolated `experiments/usb_ncm_bridge` project is still a standa
 - No OTA install or production release.
 - No merge to `main`.
 - No hardware flash until build, static review, and explicit owner approval.
+
+## Arduino + TinyUSB integration experiment
+
+An additional isolated ESP-IDF project now exists at `experiments/ava_arduino_ncm`.
+
+It pulls in Arduino-ESP32 as an ESP-IDF component alongside `esp_tinyusb`, calls `initArduino()`, uses Arduino `Preferences` to read the existing `ava_wifi` namespace, starts Wi-Fi through Arduino `WiFi`, and exposes the native USB interface as NCM. Its purpose is to validate coexistence of the two runtimes before moving the full AVA source tree.
+
+The experiment intentionally does not yet compile or replace `src/main.cpp`; it is a framework-integration harness, not a complete AVA firmware image. The separate `ava_uart_console_test` PlatformIO environment remains the candidate for moving `Serial` to CH343/UART0.
+
+CI now includes a dedicated ESP-IDF 5.5.2 / ESP32-S3 build job for this harness. A successful build will prove component/runtime compatibility only; hardware enumeration, Wi-Fi-to-USB packet forwarding, Windows DHCP, and full AVA coexistence still require separate validation.
+
+Important follow-up before integrating the full application: validate that the Wi-Fi RX callback used by the NCM bridge does not starve the existing Arduino/LwIP sockets used by weather and OTA3. OTA3's signed update code and network lock must remain unchanged.
