@@ -1,9 +1,9 @@
 {
   "schema": 3,
-  "build": 157,
+  "build": 158,
   "version": "0.0.0",
-  "commit": "bca8ebc3e6ff7026dab30c16ac9edc91e381f411",
-  "firmware_url": "https://github.com/bbasa21/ava-ESP32-S3-WROOM-N8R2/releases/download/firmware-157/ava-firmware.bin",
+  "commit": "71b742dadb0bbf3d24484fe862ddcc54cc5d601d",
+  "firmware_url": "https://github.com/bbasa21/ava-ESP32-S3-WROOM-N8R2/releases/download/firmware-158/ava-firmware.bin",
   "size": 1473616,
-  "sha256": "7d32701e2bc1fd540f1efd667fc11ed76ee19943da9586ab116af30231ae4551"
+  "sha256": "ee162c40108d88f800b07ab4af09c78bc6e1d7658c3ac3a3b61845d7284f2973"
 }
