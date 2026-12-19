@@ -143,7 +143,8 @@ bool start_usb_netif()
     ESP_ERROR_CHECK(esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(NCM_MAC)));
     ESP_ERROR_CHECK(esp_netif_set_ip_info(s_usb_netif, &s_usb_ip));
     // ESP_NETIF_FLAG_AUTOUP starts the interface when attached; IDF 5.5 has no set_up API.
-    ESP_ERROR_CHECK(esp_netif_dhcps_start(s_usb_netif));
+    // DHCP starts after Wi-Fi STA gets an upstream lease, so the first
+    // Windows lease already contains a usable upstream DNS server.
 
     // NAPT is enabled on the downstream USB interface (not the Wi-Fi STA).
     const esp_err_t napt_err = esp_netif_napt_enable(s_usb_netif);
@@ -152,7 +153,7 @@ bool start_usb_netif()
         return false;
     }
 
-    ESP_LOGI(TAG, "USB NCM router ready: host gateway 192.168.7.1/24");
+    ESP_LOGI(TAG, "USB NCM interface ready; DHCP will start after upstream Wi-Fi connects");
     return true;
 }
 
