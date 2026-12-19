@@ -1,18 +1,38 @@
 # AVA USB NCM Tethering — implementation notes
 
-Status: research complete; hardware implementation not yet flashed.
+Status: isolated UART-console build target added; NCM bridge remains a standalone build-only proof of concept. No hardware firmware has been flashed.
 
 ## Goal
 
-Use the ESP32-S3 native USB connector as a USB Ethernet adapter (NCM), while retaining the board's separate USB-to-UART connector (COM) for firmware upload and AVA logs/commands. AVA remains a Wi-Fi station on the home router and bridges the Wi-Fi network to the USB host.
+Use the ESP32-S3 native USB connector as a USB Ethernet adapter (NCM), while retaining the board's separate USB-to-UART connector (CH343 / COM6) for AVA logs, commands, and firmware upload. AVA remains a Wi-Fi station on the home router and bridges the Wi-Fi network to the USB host.
 
-## Verified repository baseline (main)
+## Observed Windows device identities
 
-- `platformio.ini` uses `espressif32@8.0.0`, Arduino framework, and `-DARDUINO_USB_CDC_ON_BOOT=1`.
+The owner supplied Windows Plug-and-Play output showing:
+
+- `USB Serial Device (COM3)`, VID:PID `303A:1001`, ESP32-S3 native USB serial/JTAG interface.
+- `USB-Enhanced-SERIAL CH343 (COM6)`, VID:PID `1A86:55D3`, external USB-to-UART bridge.
+
+This identifies the two USB interfaces, but does not prove the board's VBUS power-path topology or physical cable-to-port mapping.
+
+## Verified repository baseline
+
+- `platformio.ini` uses `espressif32@8.0.0`, Arduino framework, and native USB CDC enabled in the normal `ava` environment.
 - `src/main.cpp` uses `Serial.begin(115200)` and the same `Serial` stream for command input and diagnostics.
 - `Ava_WiFi.cpp` configures `WiFi.mode(WIFI_STA)` and loads credentials from NVS namespace `ava_wifi`, keys `ssid` and `password`.
 - OTA3 is initialized from `src/main.cpp`; its signed manifest / ECDSA code must remain unchanged.
-- The board target is ESP32-S3-WROOM-1-N8R2, with native USB-OTG and a separate COM connector reported by the owner.
+- The selected PlatformIO board target is `rymcu-esp32-s3-devkitc-1`; module configured as ESP32-S3-WROOM-1-N8R2.
+
+## New isolated build target
+
+`[env:ava_uart_console_test]` was added to `platformio.ini`:
+
+- Keeps the existing Arduino application and dependencies.
+- Sets `ARDUINO_USB_CDC_ON_BOOT=0`, so Arduino `Serial` is expected to route to UART0 / CH343 (COM6), instead of native USB CDC.
+- Leaves the default `[env:ava]` unchanged.
+- Is build-only for now. It has not been flashed or hardware-validated.
+
+Expected validation after an approved test flash: AVA boot logs and commands appear on COM6; COM3 native USB is no longer occupied by Arduino CDC and can be claimed by the NCM device stack.
 
 ## Espressif reference implementation
 
@@ -20,29 +40,26 @@ The official ESP-IDF example is:
 
 `examples/peripherals/usb/device/tusb_ncm`
 
-It explicitly supports ESP32-S3. It uses `esp_tinyusb` + `tinyusb_net` in NCM mode, Wi-Fi STA, and Espressif's internal Wi-Fi packet TX/RX callbacks to bridge Wi-Fi and USB. Its `sdkconfig.defaults` selects `CONFIG_TINYUSB_NET_MODE_NCM=y`. The component manifest depends on `espressif/esp_tinyusb ~3.0.0`.
+It supports ESP32-S3 and uses `esp_tinyusb` + `tinyusb_net` in NCM mode, Wi-Fi STA, and Espressif's internal Wi-Fi packet TX/RX callbacks.
 
 Reference:
 https://github.com/espressif/esp-idf/tree/master/examples/peripherals/usb/device/tusb_ncm
 
-## Integration constraints
+The repository's isolated `experiments/usb_ncm_bridge` project is still a standalone ESP-IDF proof-of-concept. It is not integrated into the Arduino AVA application.
 
-1. The reference is an ESP-IDF application, while AVA currently builds as PlatformIO Arduino. Do not copy its `app_main()` directly into the Arduino project.
-2. Current build flag `ARDUINO_USB_CDC_ON_BOOT=1` assigns the native USB CDC path to `Serial`. NCM needs the native USB device controller. The intended split is native USB = NCM and the board's separate USB-UART COM port = serial console/upload, but this must be proven with a compile and descriptor/port test before any flash.
-3. Existing application code relies heavily on `Serial`. Any UART rerouting must be centralized and validated; do not mass-replace blindly.
-4. Wi-Fi credentials must continue to come from the existing `ava_wifi` NVS namespace. Never add real SSID/password values to source, Kconfig defaults, or GitHub.
-5. The bridge must coexist with AVA's existing Wi-Fi reconnect, weather, Bluetooth, and OTA3 network-lock behavior. Packet callbacks must not bypass or corrupt OTA3's HTTP/TLS traffic.
-6. No flash erase, NVS erase, OTA install, production release, or merge to `main` is permitted during this work without explicit approval.
+## Remaining integration work
 
-## Implementation sequence
+1. Build `ava_uart_console_test` in CI and confirm the Arduino core's UART0 mapping for this board definition.
+2. Integrate `esp_tinyusb` NCM with the existing Arduino application, or create a separate Arduino-as-an-ESP-IDF-component experiment if PlatformIO's current Arduino environment cannot host the NCM component safely.
+3. Preserve the existing `ava_wifi` NVS credentials and Wi-Fi reconnect behavior.
+4. Ensure Wi-Fi packet forwarding does not interfere with OTA3 HTTP/TLS traffic, Bluetooth, or weather requests.
+5. Add Windows 11 host checks for NCM enumeration, DHCP/IP assignment, DNS, and internet reachability.
+6. Verify the exact board schematic's two VBUS power paths before instructing the owner to keep both cables connected simultaneously.
 
-- [ ] Create an isolated build target that proves ESP32-S3 NCM and UART console coexistence.
-- [ ] Confirm the installed PlatformIO Arduino/ESP-IDF versions and whether `esp_tinyusb` can be consumed without replacing the current build system. If not, prototype Arduino-as-an-ESP-IDF-component in a separate experiment before considering migration.
-- [ ] Route AVA logs and command input through the separate UART COM port while native USB is NCM.
-- [ ] Bridge Wi-Fi STA packets to USB NCM using the official Espressif data path; preserve NVS credentials and reconnect behavior.
-- [ ] Add host-side checks for Windows 11 NCM interface, DHCP/IP assignment, DNS, and internet reachability.
-- [ ] Only after build + static review + user approval, flash the isolated test firmware. Keep the existing OTA3 production path untouched.
+## Safety gates
 
-## Current decision
-
-Do not change `platformio.ini`, `src/main.cpp`, `Ava_WiFi.cpp`, or OTA3 sources until the isolated NCM/UART proof-of-concept is buildable. The current evidence supports the architecture, but not yet a safe drop-in patch to the production Arduino firmware.
+- No Wi-Fi credentials in source or CI.
+- No NVS erase or flash erase.
+- No OTA install or production release.
+- No merge to `main`.
+- No hardware flash until build, static review, and explicit owner approval.
