@@ -16,7 +16,9 @@ on:
       - "tools/**"
       - "ota/**"
   push:
-    branches-ignore: [main]
+    # The NCM integration branch is intentionally not full-built on every commit.
+    # Its complete AVA build is reserved for the final integration checkpoint.
+    branches-ignore: [main, work/usb-ncm-integration]
     paths:
       - "src/**"
       - "include/**"
