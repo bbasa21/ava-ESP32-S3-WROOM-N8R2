@@ -150,6 +150,7 @@ bool set_usb_dhcp_dns(bool enabled)
     }
 
     dhcps_offer_t offer_dns = static_cast<dhcps_offer_t>(0);
+    bool dns_ready = !enabled;
 
     if (enabled) {
         IPAddress upstream_dns = WiFi.dnsIP(0);
@@ -207,7 +208,8 @@ bool set_usb_dhcp_dns(bool enabled)
         return false;
     }
 
-    return start_usb_dhcp();
+    const bool dhcp_started = start_usb_dhcp();
+    return dhcp_started && dns_ready;
 }
 
 bool start_usb_netif()
