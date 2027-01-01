@@ -294,19 +294,21 @@ void service_upstream_wifi()
         } else {
             ESP_LOGW(TAG, "Wi-Fi upstream disconnected; USB LAN remains active");
 
-            if (s_napt_enabled) {
-                const esp_err_t err = esp_netif_napt_disable(s_usb_netif);
-                if (err == ESP_OK) {
-                    s_napt_enabled = false;
-                    ESP_LOGI(TAG, "USB IPv4 NAPT disabled");
-                } else {
-                    ESP_LOGE(TAG, "NAPT disable failed: %s", esp_err_to_name(err));
-                }
-            }
         }
     }
 
     if (!connected) {
+        if (s_napt_enabled && now - s_last_napt_attempt >= 5000) {
+            s_last_napt_attempt = now;
+            const esp_err_t err = esp_netif_napt_disable(s_usb_netif);
+            if (err == ESP_OK) {
+                s_napt_enabled = false;
+                ESP_LOGI(TAG, "USB IPv4 NAPT disabled");
+            } else {
+                ESP_LOGE(TAG, "NAPT disable failed: %s", esp_err_to_name(err));
+            }
+        }
+
         if (!s_dns_configured && now - s_last_dns_attempt >= 5000) {
             s_last_dns_attempt = now;
             s_dns_configured = set_usb_dhcp_dns(false);
@@ -350,7 +352,8 @@ extern "C" bool tud_network_recv_cb(const uint8_t *src, uint16_t size)
     const esp_err_t err = esp_netif_receive(s_usb_netif, owned, size, nullptr);
 
     if (err != ESP_OK) {
-        free(owned);
+        // esp_netif_receive() releases the supplied buffer through
+        // driver_free_rx_buffer on its error path as well.
         ESP_LOGW(TAG, "USB RX delivery failed: %s", esp_err_to_name(err));
     }
 
@@ -389,7 +392,7 @@ bool avaNcmBegin()
     // for NCM notifications before TinyUSB builds the configuration.
     s_ep_out = tinyusb_get_free_duplex_endpoint();
     s_ep_in = static_cast<uint8_t>(s_ep_out | 0x80);
-    s_ep_notify = tinyusb_get_free_in_endpoint();
+    s_ep_notify = static_cast<uint8_t>(tinyusb_get_free_in_endpoint() | 0x80);
 
     if (s_ep_out == 0 || s_ep_notify == 0) {
         ESP_LOGE(TAG, "Unable to reserve NCM endpoints");
