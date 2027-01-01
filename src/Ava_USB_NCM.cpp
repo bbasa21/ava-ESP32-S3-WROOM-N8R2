@@ -1,6 +1,6 @@
 #include "Ava_USB_NCM.h"
 
-#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 0
+#if defined(AVA_USB_NCM_ENABLED) && AVA_USB_NCM_ENABLED
 
 #include <Arduino.h>
 #include <WiFi.h>
