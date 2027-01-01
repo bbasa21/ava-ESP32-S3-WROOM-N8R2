@@ -52,7 +52,7 @@ jobs:
 
           def section(name):
               start = text.index(f"[env:{name}]")
-              end = text.find("\\n[env:", start + 1)
+              end = text.find("\n[env:", start + 1)
               return text[start:] if end < 0 else text[start:end]
 
           default = section("ava")
