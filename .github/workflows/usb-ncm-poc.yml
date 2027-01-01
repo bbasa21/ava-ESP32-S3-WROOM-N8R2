@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/usb-ncm-tethering
+      - work/usb-ncm-integration
     paths:
       - "experiments/usb_ncm_bridge/**"
       - "experiments/ava_arduino_ncm/**"
