@@ -47,15 +47,26 @@ https://github.com/espressif/esp-idf/tree/master/examples/peripherals/usb/device
 
 The repository's isolated `experiments/usb_ncm_bridge` project is still a standalone ESP-IDF proof-of-concept. It is not integrated into the Arduino AVA application.
 
-## Remaining integration work
+## Integrated AVA implementation
 
-1. Move the full AVA source tree and its Arduino services into the validated ESP-IDF + Arduino component build, while keeping the current PlatformIO production environment untouched.
-2. Reconcile startup ownership: initialize Arduino, ESP-NETIF, event loop, TinyUSB, Wi-Fi STA, and the USB NCM netif exactly once.
-3. Review USB RX/TX buffer ownership and lifetime, DHCP/DNS behavior, default routing, IPv4 forwarding, and NAPT before hardware testing.
-4. Preserve the existing `ava_wifi` NVS credentials and Wi-Fi reconnect behavior.
-5. Verify that forwarding does not interfere with OTA3 HTTP/TLS traffic, Bluetooth, weather requests, or the existing network lock.
-6. Add Windows 11 host checks for NCM enumeration, DHCP/IP assignment, DNS, and internet reachability.
-7. Verify the exact board schematic's two VBUS power paths before instructing the owner to keep both cables connected simultaneously.
+The production integration path uses the Arduino-ESP32 core's built-in TinyUSB NCM class directly. This keeps the existing PlatformIO application and U8g2 display dependency intact; the full AVA project does not need to be migrated to a separate ESP-IDF `app_main`.
+
+- `src/Ava_USB_NCM.cpp` owns the custom NCM descriptor, TinyUSB packet callbacks, USB-side ESP-NETIF, DHCP server, DNS offer, and NAPT state.
+- `src/main.cpp` starts NCM after `avaWiFiBegin()` and services it on every main-loop pass, before the OTA busy early return. Existing Wi-Fi STA and `ava_wifi` NVS credentials remain authoritative.
+- `[env:ava_ncm]` selects native USB OTG/TinyUSB mode, disables boot CDC so `Serial` uses UART0/CH343, and defines `AVA_USB_NCM_ENABLED=1`.
+- The NCM implementation is compiled only when that feature flag is present. Normal AVA/UART/OTA test environments use no-op stubs and do not link NCM symbols.
+- USB LAN address: `192.168.7.1/24`; host-facing MAC: `02:41:56:41:00:01`; ESP32-side netif MAC: `02:41:56:41:00:02`.
+- DHCP starts independently of Wi-Fi. NAPT and the DHCP DNS offer are enabled after Wi-Fi STA connectivity and disabled/retried when the upstream disconnects.
+
+## Remaining validation work
+
+1. Perform the first full build of `[env:ava_ncm]` after implementation review is complete. This has intentionally not been run yet.
+2. Validate the generated USB configuration descriptor and NCM enumeration on Windows 11.
+3. Validate DHCP lease (`192.168.7.x`), gateway (`192.168.7.1`), DNS resolution, and end-to-end internet access.
+4. Test Wi-Fi disconnect/reconnect while USB remains attached; local AVA access and DHCP must remain available without upstream internet.
+5. Verify forwarding does not interfere with OTA3 HTTP/TLS traffic, Bluetooth, weather requests, or the existing network lock.
+6. Verify the exact board schematic's two VBUS power paths before instructing the owner to keep both USB cables connected simultaneously.
+7. Flash only after the full build, static review, and explicit owner approval.
 
 ## Safety gates
 
