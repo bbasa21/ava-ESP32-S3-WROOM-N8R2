@@ -28,7 +28,9 @@
 
 namespace {
 constexpr char TAG[] = "AVA_USB_NCM";
-constexpr uint8_t NCM_MAC[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01};
+constexpr uint8_t NCM_HOST_MAC[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01};
+// The ESP32-side netif must not share the host-facing NCM MAC address.
+constexpr uint8_t USB_NETIF_MAC[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x02};
 
 esp_netif_t *s_usb_netif = nullptr;
 esp_netif_driver_base_t s_usb_driver_base = {};
@@ -97,13 +99,9 @@ esp_err_t usb_to_lwip(void *buffer, uint16_t len, void *)
     }
     memcpy(owned, buffer, len);
 
-    const esp_err_t err = esp_netif_receive(s_usb_netif, owned, len, nullptr);
-    if (err != ESP_OK) {
-        // If esp_netif_receive rejects the frame before taking ownership,
-        // release the copy here. The driver callback handles accepted frames.
-        free(owned);
-    }
-    return err;
+    // esp_netif_receive transfers ownership to the Ethernet input path;
+    // driver_free_rx_buffer releases the copy on both accepted and error paths.
+    return esp_netif_receive(s_usb_netif, owned, len, nullptr);
 }
 
 void tinyusb_tx_buffer_free(void *token, void *)
@@ -202,7 +200,7 @@ bool start_usb_netif()
     static const esp_netif_inherent_config_t base_cfg = {
         .flags = static_cast<esp_netif_flags_t>(
             ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP),
-        .mac = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01},
+        .mac = {0x02, 0x41, 0x56, 0x41, 0x00, 0x02},
         .ip_info = &s_usb_ip,
         .get_ip_event = 0,
         .lost_ip_event = 0,
@@ -227,7 +225,7 @@ bool start_usb_netif()
     }
 
     ESP_ERROR_CHECK(esp_netif_attach(s_usb_netif, &s_usb_driver_base));
-    ESP_ERROR_CHECK(esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(NCM_MAC)));
+    ESP_ERROR_CHECK(esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(USB_NETIF_MAC)));
     ESP_ERROR_CHECK(esp_netif_set_ip_info(s_usb_netif, &s_usb_ip));
 
     // Start the host LAN immediately. It must not depend on Wi-Fi association.
@@ -343,8 +341,10 @@ extern "C" void app_main(void)
         .free_tx_buffer = tinyusb_tx_buffer_free,
         .user_context = nullptr,
     };
-    memcpy(net_cfg.mac_addr, NCM_MAC, sizeof(NCM_MAC));
+    memcpy(net_cfg.mac_addr, NCM_HOST_MAC, sizeof(NCM_HOST_MAC));
     ESP_ERROR_CHECK(tinyusb_net_init(&net_cfg));
+    // Keep the USB Ethernet link available even while Wi-Fi is disconnected.
+    tud_network_link_state(0, true);
 
     if (!start_usb_netif()) {
         ESP_LOGE(TAG, "USB NCM network interface startup failed");
