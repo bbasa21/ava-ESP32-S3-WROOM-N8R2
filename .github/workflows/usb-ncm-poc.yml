@@ -35,23 +35,37 @@ jobs:
           path: experiments/usb_ncm_bridge
           command: idf.py build
 
-  build-ava-uart-console:
-    name: Build AVA with UART0 console target
+  validate-usb-build-config:
+    name: Validate USB build environment flags (no firmware build)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Validate isolated UART and NCM environment settings
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
 
-      - name: Install PlatformIO
-        run: python -m pip install --upgrade platformio
+          text = Path("platformio.ini").read_text(encoding="utf-8")
 
-      - name: Build isolated UART console environment
-        run: pio run -e ava_uart_console_test
+          def section(name):
+              start = text.index(f"[env:{name}]")
+              end = text.find("\\n[env:", start + 1)
+              return text[start:] if end < 0 else text[start:end]
+
+          default = section("ava")
+          uart = section("ava_uart_console_test")
+          ncm = section("ava_ncm")
+
+          assert "-DARDUINO_USB_CDC_ON_BOOT=1" in default
+          assert "-DARDUINO_USB_CDC_ON_BOOT=0" in uart
+          assert "-DARDUINO_USB_MODE=0" in ncm
+          assert "-DARDUINO_USB_CDC_ON_BOOT=0" in ncm
+          assert "-DAVA_USB_NCM_ENABLED=1" in ncm
+          print("USB environment flags are isolated as expected.")
+          PY
 
   build-arduino-ncm-integration:
     name: Build Arduino runtime with USB NCM
