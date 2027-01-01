@@ -145,53 +145,64 @@ bool start_usb_dhcp()
 
 bool set_usb_dhcp_dns(bool enabled)
 {
-    if (s_usb_netif == nullptr || !stop_usb_dhcp()) {
+    if (s_usb_netif == nullptr) {
         return false;
     }
 
     dhcps_offer_t offer_dns = static_cast<dhcps_offer_t>(0);
-    bool dns_ready = !enabled;
+    IPAddress upstream_dns(0, 0, 0, 0);
 
+    // Resolve the upstream DNS before touching DHCP. During Wi-Fi
+    // association the DNS address can briefly be unavailable; in that
+    // case keep the existing DHCP server running and retry later.
     if (enabled) {
-        IPAddress upstream_dns = WiFi.dnsIP(0);
+        upstream_dns = WiFi.dnsIP(0);
         if (upstream_dns == IPAddress(0, 0, 0, 0)) {
             upstream_dns = WiFi.gatewayIP();
         }
 
-        if (upstream_dns != IPAddress(0, 0, 0, 0)) {
-            esp_netif_dns_info_t dns = {};
-            dns.ip.type = IPADDR_TYPE_V4;
-            IP4_ADDR(
-                &dns.ip.u_addr.ip4,
-                upstream_dns[0],
-                upstream_dns[1],
-                upstream_dns[2],
-                upstream_dns[3]
-            );
-
-            const esp_err_t dns_err =
-                esp_netif_set_dns_info(s_usb_netif, ESP_NETIF_DNS_MAIN, &dns);
-
-            if (dns_err == ESP_OK) {
-                offer_dns = OFFER_DNS;
-                dns_ready = true;
-                ESP_LOGI(
-                    TAG,
-                    "USB DHCP DNS: %u.%u.%u.%u",
-                    upstream_dns[0],
-                    upstream_dns[1],
-                    upstream_dns[2],
-                    upstream_dns[3]
-                );
-            } else {
-                ESP_LOGE(TAG, "Setting DHCP DNS failed: %s",
-                         esp_err_to_name(dns_err));
-            }
-        } else {
-            ESP_LOGW(TAG, "No upstream DNS; DHCP DNS option omitted");
+        if (upstream_dns == IPAddress(0, 0, 0, 0)) {
+            ESP_LOGW(TAG, "Upstream DNS not ready; keeping USB DHCP unchanged");
+            return false;
         }
     } else {
         ESP_LOGI(TAG, "USB DHCP DNS disabled while Wi-Fi is offline");
+    }
+
+    if (!stop_usb_dhcp()) {
+        return false;
+    }
+
+    if (enabled) {
+        esp_netif_dns_info_t dns = {};
+        dns.ip.type = IPADDR_TYPE_V4;
+        IP4_ADDR(
+            &dns.ip.u_addr.ip4,
+            upstream_dns[0],
+            upstream_dns[1],
+            upstream_dns[2],
+            upstream_dns[3]
+        );
+
+        const esp_err_t dns_err =
+            esp_netif_set_dns_info(s_usb_netif, ESP_NETIF_DNS_MAIN, &dns);
+
+        if (dns_err != ESP_OK) {
+            ESP_LOGE(TAG, "Setting DHCP DNS failed: %s",
+                     esp_err_to_name(dns_err));
+            start_usb_dhcp();
+            return false;
+        }
+
+        offer_dns = OFFER_DNS;
+        ESP_LOGI(
+            TAG,
+            "USB DHCP DNS: %u.%u.%u.%u",
+            upstream_dns[0],
+            upstream_dns[1],
+            upstream_dns[2],
+            upstream_dns[3]
+        );
     }
 
     const esp_err_t option_err = esp_netif_dhcps_option(
@@ -209,8 +220,7 @@ bool set_usb_dhcp_dns(bool enabled)
         return false;
     }
 
-    const bool dhcp_started = start_usb_dhcp();
-    return dhcp_started && dns_ready;
+    return start_usb_dhcp();
 }
 
 bool start_usb_netif()
