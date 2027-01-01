@@ -254,21 +254,40 @@ bool start_usb_netif()
         return false;
     }
 
-    ESP_ERROR_CHECK(esp_netif_attach(s_usb_netif, &s_usb_driver_base));
-    ESP_ERROR_CHECK(
-        esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(NETIF_MAC))
+    esp_err_t err = esp_netif_attach(s_usb_netif, &s_usb_driver_base);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "USB netif attach failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    err = esp_netif_set_mac(
+        s_usb_netif,
+        const_cast<uint8_t *>(NETIF_MAC)
     );
-    ESP_ERROR_CHECK(esp_netif_set_ip_info(s_usb_netif, &s_usb_ip));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "USB netif MAC setup failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    err = esp_netif_set_ip_info(s_usb_netif, &s_usb_ip);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "USB netif IP setup failed: %s", esp_err_to_name(err));
+        return false;
+    }
 
     // DHCP is always available, even before Wi-Fi connects.
     dhcps_offer_t no_dns = static_cast<dhcps_offer_t>(0);
-    ESP_ERROR_CHECK(esp_netif_dhcps_option(
+    err = esp_netif_dhcps_option(
         s_usb_netif,
         ESP_NETIF_OP_SET,
         ESP_NETIF_DOMAIN_NAME_SERVER,
         &no_dns,
         sizeof(no_dns)
-    ));
+    );
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "USB DHCP initialization failed: %s", esp_err_to_name(err));
+        return false;
+    }
 
     if (!start_usb_dhcp()) {
         return false;
