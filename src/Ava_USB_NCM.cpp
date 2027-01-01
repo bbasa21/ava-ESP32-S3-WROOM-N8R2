@@ -391,13 +391,15 @@ bool avaNcmBegin()
     // Reserve one duplex endpoint for bulk traffic and one IN endpoint
     // for NCM notifications before TinyUSB builds the configuration.
     s_ep_out = tinyusb_get_free_duplex_endpoint();
-    s_ep_in = static_cast<uint8_t>(s_ep_out | 0x80);
-    s_ep_notify = static_cast<uint8_t>(tinyusb_get_free_in_endpoint() | 0x80);
+    const uint8_t ep_notify = tinyusb_get_free_in_endpoint();
 
-    if (s_ep_out == 0 || s_ep_notify == 0) {
+    if (s_ep_out == 0 || ep_notify == 0) {
         ESP_LOGE(TAG, "Unable to reserve NCM endpoints");
         return false;
     }
+
+    s_ep_in = static_cast<uint8_t>(s_ep_out | 0x80);
+    s_ep_notify = static_cast<uint8_t>(ep_notify | 0x80);
 
     s_string_interface = tinyusb_add_string_descriptor("AVA USB NCM");
     s_string_mac = tinyusb_add_string_descriptor("024156410001");
