@@ -37,6 +37,7 @@
 #include "Ava_QnA.h"
 #include "Ava_AI.h"
 #include "Ava_WiFi.h"
+#include "Ava_USB_NCM.h"
 #include "Ava_OTA_V3.h"
 #include "Ava_OTA_V3_Display.h"
 #include "Ava_OTA_V3_BootGuard.h"
@@ -172,6 +173,12 @@ void setup() {
 
   avaWiFiBegin();
 
+  // Native USB NCM shares AVA's existing Wi-Fi STA as its upstream.
+  // Failure to start tethering must not stop AVA's normal boot.
+  if (!avaNcmBegin()) {
+    Serial.println("[NCM] USB tethering startup failed; AVA Wi-Fi remains available.");
+  }
+
   AvaBluetooth::begin();
 
   // OTA V3 uses one background worker. BootGuard starts after core services.
@@ -189,6 +196,9 @@ void loop() {
   // Queue automatic OTA checks before background Wi-Fi/Weather traffic.
   avaOTAV3Tick();
   avaWiFiUpdate();
+
+  // Keep USB DHCP/NAPT service alive even while OTA owns the network worker.
+  avaNcmUpdate();
 
   // One worker owns all OTA network and flash operations.
   // The main loop only services BootGuard and renders an OLED snapshot.
