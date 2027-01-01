@@ -1,6 +1,6 @@
 # AVA USB NCM Tethering — implementation notes
 
-Status: all three CI build jobs passed in workflow run #12, including the Arduino + TinyUSB NCM integration harness. The full AVA application is not yet integrated, and no hardware firmware has been flashed.
+Status: the previous baseline passed all three CI jobs in workflow run #12. The isolated Arduino + TinyUSB harness has since been revised on `work/usb-ncm-integration`; CI for these new changes is pending. The full AVA application is not yet integrated, and no hardware firmware has been flashed.
 
 ## Goal
 
@@ -69,10 +69,12 @@ The repository's isolated `experiments/usb_ncm_bridge` project is still a standa
 
 An additional isolated ESP-IDF project now exists at `experiments/ava_arduino_ncm`.
 
-It pulls in Arduino-ESP32 as an ESP-IDF component alongside `esp_tinyusb`, calls `initArduino()`, uses Arduino `Preferences` to read the existing `ava_wifi` namespace, starts Wi-Fi through Arduino `WiFi`, and exposes the native USB interface as NCM. Its purpose is to validate coexistence of the two runtimes before moving the full AVA source tree.
+It pulls in Arduino-ESP32 as an ESP-IDF component alongside `esp_tinyusb`, calls `initArduino()`, uses Arduino `Preferences` to read the existing `ava_wifi` namespace, starts Wi-Fi through Arduino `WiFi`, and exposes the native USB interface as NCM. Arduino `WiFi.mode()` owns ESP-NETIF and the default event-loop initialization; the harness must not initialize those systems a second time. The harness is an integration test target, not the production firmware.
 
 The experiment intentionally does not yet compile or replace `src/main.cpp`; it is a framework-integration harness, not a complete AVA firmware image. The separate `ava_uart_console_test` PlatformIO environment remains the candidate for moving `Serial` to CH343/UART0.
 
 CI run #12 (`7b0f39e`) successfully built all three targets: the isolated UART console, the standalone ESP-IDF NCM bridge, and this Arduino + TinyUSB NCM harness. This proves compile-time component/runtime compatibility only; hardware enumeration, Wi-Fi-to-USB packet forwarding, Windows DHCP, and full AVA coexistence still require separate validation.
 
-Important follow-up before integrating the full application: validate that the Wi-Fi RX callback used by the NCM bridge does not starve the existing Arduino/LwIP sockets used by weather and OTA3. OTA3's signed update code and network lock must remain unchanged.
+The work-branch harness now starts USB DHCP immediately, keeps the USB network link independent of Wi-Fi association, enables NAPT only after the Wi-Fi STA obtains an IP address, and updates the DHCP DNS option from the main service loop rather than inside the Wi-Fi event callback. It disables NAPT and removes the DNS offer when the STA disconnects. The host-facing NCM MAC and ESP32-side lwIP netif MAC are distinct.
+
+Important follow-up before integrating the full application: validate on CI and hardware that DHCP/DNS/NAPT work as intended, and verify that Wi-Fi packet forwarding does not starve the existing Arduino/LwIP sockets used by weather and OTA3. OTA3's signed update code and network lock must remain unchanged. The full application migration must preserve the current PlatformIO `ava` environment and must not be treated as production-ready until it builds and passes hardware tests.
