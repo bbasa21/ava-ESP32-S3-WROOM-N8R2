@@ -1,5 +1,7 @@
 #include "Ava_USB_NCM.h"
 
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 0
+
 #include <Arduino.h>
 #include <WiFi.h>
 #include <USB.h>
@@ -450,3 +452,18 @@ void avaNcmUpdate()
 
     service_upstream_wifi();
 }
+
+#else
+
+// The normal AVA environment uses USB Serial/JTAG (ARDUINO_USB_MODE=1).
+// Keep its existing USB console untouched; NCM is enabled only in ava_ncm.
+bool avaNcmBegin()
+{
+    return true;
+}
+
+void avaNcmUpdate()
+{
+}
+
+#endif
