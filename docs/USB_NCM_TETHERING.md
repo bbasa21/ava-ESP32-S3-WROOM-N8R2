@@ -1,6 +1,6 @@
 # AVA USB NCM Tethering — implementation notes
 
-Status: the previous baseline passed all three CI jobs in workflow run #12. The isolated Arduino + TinyUSB harness has since been revised on `work/usb-ncm-integration`; CI for these new changes is pending. The full AVA application is not yet integrated, and no hardware firmware has been flashed.
+Status: CI workflow run #19 passed all three isolated validation jobs. A native Arduino TinyUSB NCM service has now been added to the AVA source tree and wired into `setup()` / `loop()` on `work/usb-ncm-integration`, with a dedicated `[env:ava_ncm]` PlatformIO environment. The new full-application environment has not yet been compiled, and no hardware firmware has been flashed. CI run #19 validates the isolated UART/NCM harnesses, not this newly integrated AVA firmware.
 
 ## Goal
 
