@@ -174,6 +174,7 @@ bool set_usb_dhcp_dns(bool enabled)
 
             if (dns_err == ESP_OK) {
                 offer_dns = OFFER_DNS;
+                dns_ready = true;
                 ESP_LOGI(
                     TAG,
                     "USB DHCP DNS: %u.%u.%u.%u",
