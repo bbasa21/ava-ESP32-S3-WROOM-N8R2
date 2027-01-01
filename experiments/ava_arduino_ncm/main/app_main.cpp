@@ -1,12 +1,13 @@
 /*
  * AVA USB NCM router harness.
  *
- * USB NCM is exposed as a real esp-netif/LwIP interface. Windows receives
- * DHCP configuration from AVA; LwIP forwards and NAPT-translates USB-host
- * traffic through AVA's existing Wi-Fi STA connection.
+ * This isolated ESP-IDF + Arduino target validates the NCM network interface
+ * before the full AVA application is migrated. It is not a production image.
  *
- * This remains an isolated IDF+Arduino integration target. It does not yet
- * replace the production PlatformIO application or touch stored credentials.
+ * USB NCM / DHCP remain available without Wi-Fi. IPv4 NAPT and the upstream
+ * DNS lease option are enabled only after the existing Arduino Wi-Fi STA gets
+ * an IP address. Wi-Fi event callbacks only publish state; network changes
+ * are applied from app_main's task.
  */
 
 #include <Arduino.h>
@@ -16,10 +17,8 @@
 #include <WiFi.h>
 
 #include <esp_err.h>
-#include <esp_event.h>
 #include <esp_log.h>
 #include <esp_netif.h>
-#include <esp_wifi.h>
 #include <lwip/ip4_addr.h>
 #include <dhcpserver/dhcpserver.h>
 
@@ -34,16 +33,20 @@ constexpr uint8_t NCM_MAC[6] = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01};
 esp_netif_t *s_usb_netif = nullptr;
 esp_netif_driver_base_t s_usb_driver_base = {};
 esp_netif_ip_info_t s_usb_ip = {};
+bool s_napt_enabled = false;
+bool s_usb_dhcp_running = false;
+
+portMUX_TYPE s_wifi_event_mux = portMUX_INITIALIZER_UNLOCKED;
+bool s_wifi_state_changed = false;
 
 esp_err_t usb_netif_transmit(void *, void *buffer, size_t len)
 {
     if (buffer == nullptr || len == 0 || len > UINT16_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    // TinyUSB's "sync" API only queues tud_network_xmit(); the USB host
-    // may request the payload later. Never hand it an lwIP-owned buffer.
-    // Give TinyUSB a private copy and release it from free_tx_buffer after
-    // tud_network_xmit_cb() has copied the frame into its USB transfer buffer.
+
+    // tinyusb_net_send_async owns this copy until free_tx_buffer is called.
+    // Never pass an lwIP-owned buffer to an asynchronous USB transfer.
     void *owned = malloc(len);
     if (owned == nullptr) {
         return ESP_ERR_NO_MEM;
@@ -60,8 +63,8 @@ esp_err_t usb_netif_transmit(void *, void *buffer, size_t len)
 
 void usb_netif_free_rx(void *, void *buffer)
 {
-    // ethernetif_input() wraps this buffer in a custom pbuf. It is released
-    // only when lwIP finishes processing the packet.
+    // esp_netif's Ethernet input path wraps this in a custom pbuf.
+    // The buffer is released when lwIP finishes processing the packet.
     free(buffer);
 }
 
@@ -86,25 +89,108 @@ esp_err_t usb_to_lwip(void *buffer, uint16_t len, void *)
         return ESP_ERR_INVALID_STATE;
     }
 
-    // TinyUSB renews/reuses its USB OUT packet buffer immediately after this
-    // callback returns. ESP-IDF ethernetif_input() wraps the supplied buffer
-    // in a custom pbuf without copying it, so pass lwIP an owned copy.
+    // NCM may reuse its OUT buffer as soon as this callback returns.
+    // Give lwIP an owned copy and release it through driver_free_rx_buffer.
     void *owned = malloc(len);
     if (owned == nullptr) {
         return ESP_ERR_NO_MEM;
     }
     memcpy(owned, buffer, len);
 
-    // driver_free_rx_buffer releases this copy when lwIP frees its custom pbuf,
-    // including the error paths inside ethernetif_input().
-    return esp_netif_receive(s_usb_netif, owned, len, nullptr);
+    const esp_err_t err = esp_netif_receive(s_usb_netif, owned, len, nullptr);
+    if (err != ESP_OK) {
+        // If esp_netif_receive rejects the frame before taking ownership,
+        // release the copy here. The driver callback handles accepted frames.
+        free(owned);
+    }
+    return err;
 }
 
 void tinyusb_tx_buffer_free(void *token, void *)
 {
-    // Called after TinyUSB has copied the queued frame into its USB TX buffer,
-    // or when an asynchronous send is dropped before transmission.
+    // Called when the async NCM sender no longer needs its queued frame copy.
     free(token);
+}
+
+bool stop_usb_dhcp()
+{
+    if (!s_usb_dhcp_running) {
+        return true;
+    }
+
+    const esp_err_t err = esp_netif_dhcps_stop(s_usb_netif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_LOGE(TAG, "DHCP stop failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    s_usb_dhcp_running = false;
+    return true;
+}
+
+bool start_usb_dhcp()
+{
+    if (s_usb_dhcp_running) {
+        return true;
+    }
+
+    const esp_err_t err = esp_netif_dhcps_start(s_usb_netif);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "DHCP start failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    s_usb_dhcp_running = true;
+    return true;
+}
+
+bool set_usb_dhcp_dns(bool enabled)
+{
+    if (s_usb_netif == nullptr || !stop_usb_dhcp()) {
+        return false;
+    }
+
+    dhcps_offer_t offer_dns = static_cast<dhcps_offer_t>(0);
+
+    if (enabled) {
+        IPAddress upstream_dns = WiFi.dnsIP(0);
+        if (upstream_dns == IPAddress(0, 0, 0, 0)) {
+            upstream_dns = WiFi.gatewayIP();
+        }
+
+        if (upstream_dns != IPAddress(0, 0, 0, 0)) {
+            esp_netif_dns_info_t dns = {};
+            dns.ip.type = IPADDR_TYPE_V4;
+            IP4_ADDR(&dns.ip.u_addr.ip4, upstream_dns[0], upstream_dns[1],
+                     upstream_dns[2], upstream_dns[3]);
+
+            const esp_err_t dns_err =
+                esp_netif_set_dns_info(s_usb_netif, ESP_NETIF_DNS_MAIN, &dns);
+            if (dns_err == ESP_OK) {
+                offer_dns = OFFER_DNS;
+                ESP_LOGI(TAG, "USB DHCP DNS: %u.%u.%u.%u",
+                         upstream_dns[0], upstream_dns[1],
+                         upstream_dns[2], upstream_dns[3]);
+            } else {
+                ESP_LOGE(TAG, "Setting USB DHCP DNS failed: %s",
+                         esp_err_to_name(dns_err));
+            }
+        } else {
+            ESP_LOGW(TAG, "No upstream DNS or gateway; USB DHCP will omit DNS");
+        }
+    } else {
+        ESP_LOGI(TAG, "USB DHCP DNS option disabled until Wi-Fi reconnects");
+    }
+
+    const esp_err_t option_err = esp_netif_dhcps_option(
+        s_usb_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+        &offer_dns, sizeof(offer_dns));
+    if (option_err != ESP_OK) {
+        ESP_LOGE(TAG, "Setting USB DHCP DNS option failed: %s",
+                 esp_err_to_name(option_err));
+        start_usb_dhcp();
+        return false;
+    }
+
+    return start_usb_dhcp();
 }
 
 bool start_usb_netif()
@@ -114,7 +200,8 @@ bool start_usb_netif()
     IP4_ADDR(reinterpret_cast<ip4_addr_t *>(&s_usb_ip.netmask), 255, 255, 255, 0);
 
     static const esp_netif_inherent_config_t base_cfg = {
-        .flags = static_cast<esp_netif_flags_t>(ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP),
+        .flags = static_cast<esp_netif_flags_t>(
+            ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP),
         .mac = {0x02, 0x41, 0x56, 0x41, 0x00, 0x01},
         .ip_info = &s_usb_ip,
         .get_ip_event = 0,
@@ -142,18 +229,18 @@ bool start_usb_netif()
     ESP_ERROR_CHECK(esp_netif_attach(s_usb_netif, &s_usb_driver_base));
     ESP_ERROR_CHECK(esp_netif_set_mac(s_usb_netif, const_cast<uint8_t *>(NCM_MAC)));
     ESP_ERROR_CHECK(esp_netif_set_ip_info(s_usb_netif, &s_usb_ip));
-    // ESP_NETIF_FLAG_AUTOUP starts the interface when attached; IDF 5.5 has no set_up API.
-    // DHCP starts after Wi-Fi STA gets an upstream lease, so the first
-    // Windows lease already contains a usable upstream DNS server.
 
-    // NAPT is enabled on the downstream USB interface (not the Wi-Fi STA).
-    const esp_err_t napt_err = esp_netif_napt_enable(s_usb_netif);
-    if (napt_err != ESP_OK) {
-        ESP_LOGE(TAG, "NAPT enable failed: %s", esp_err_to_name(napt_err));
+    // Start the host LAN immediately. It must not depend on Wi-Fi association.
+    dhcps_offer_t no_dns = static_cast<dhcps_offer_t>(0);
+    ESP_ERROR_CHECK(esp_netif_dhcps_option(
+        s_usb_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+        &no_dns, sizeof(no_dns)));
+
+    if (!start_usb_dhcp()) {
         return false;
     }
 
-    ESP_LOGI(TAG, "USB NCM interface ready; DHCP will start after upstream Wi-Fi connects");
+    ESP_LOGI(TAG, "USB LAN ready: 192.168.7.1/24; DHCP active; NAPT waits for Wi-Fi");
     return true;
 }
 
@@ -162,7 +249,7 @@ bool load_saved_wifi(char *ssid, size_t ssid_size,
 {
     Preferences prefs;
     if (!prefs.begin("ava_wifi", true)) {
-        ESP_LOGE(TAG, "Cannot open existing ava_wifi NVS namespace");
+        ESP_LOGE(TAG, "Cannot open ava_wifi NVS namespace");
         return false;
     }
 
@@ -181,71 +268,56 @@ bool load_saved_wifi(char *ssid, size_t ssid_size,
     return true;
 }
 
-bool refresh_usb_dhcp_dns()
-{
-    if (s_usb_netif == nullptr) {
-        return false;
-    }
-
-    // Use the DNS server learned by the Wi-Fi STA. If the upstream DHCP lease
-    // did not provide one, use the upstream gateway as its usual DNS forwarder.
-    IPAddress upstream_dns = WiFi.dnsIP(0);
-    if (upstream_dns == IPAddress(0, 0, 0, 0)) {
-        upstream_dns = WiFi.gatewayIP();
-    }
-    if (upstream_dns == IPAddress(0, 0, 0, 0)) {
-        ESP_LOGW(TAG, "No upstream DNS address yet; keeping current USB DHCP DNS");
-        return false;
-    }
-
-    esp_err_t err = esp_netif_dhcps_stop(s_usb_netif);
-    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
-        ESP_LOGE(TAG, "Cannot stop USB DHCP server for DNS update: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    esp_netif_dns_info_t dns = {};
-    dns.ip.type = IPADDR_TYPE_V4;
-    IP4_ADDR(&dns.ip.u_addr.ip4, upstream_dns[0], upstream_dns[1],
-             upstream_dns[2], upstream_dns[3]);
-
-    err = esp_netif_set_dns_info(s_usb_netif, ESP_NETIF_DNS_MAIN, &dns);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot set USB DHCP upstream DNS: %s", esp_err_to_name(err));
-        esp_netif_dhcps_start(s_usb_netif);
-        return false;
-    }
-
-    dhcps_offer_t offer_dns = OFFER_DNS;
-    err = esp_netif_dhcps_option(s_usb_netif, ESP_NETIF_OP_SET,
-                                 ESP_NETIF_DOMAIN_NAME_SERVER,
-                                 &offer_dns, sizeof(offer_dns));
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot enable DNS option in USB DHCP: %s", esp_err_to_name(err));
-        esp_netif_dhcps_start(s_usb_netif);
-        return false;
-    }
-
-    err = esp_netif_dhcps_start(s_usb_netif);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot restart USB DHCP server: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    ESP_LOGI(TAG, "USB DHCP DNS updated from upstream: %u.%u.%u.%u",
-             upstream_dns[0], upstream_dns[1], upstream_dns[2], upstream_dns[3]);
-    return true;
-}
-
 void on_wifi_event(arduino_event_t *event)
 {
-    if (event == nullptr) return;
+    if (event == nullptr) {
+        return;
+    }
 
-    if (event->event_id == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-        ESP_LOGI(TAG, "Wi-Fi STA has upstream IP; configuring USB DHCP DNS");
-        refresh_usb_dhcp_dns();
-    } else if (event->event_id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "Wi-Fi STA disconnected; USB link remains local, internet pauses");
+    if (event->event_id == ARDUINO_EVENT_WIFI_STA_GOT_IP ||
+        event->event_id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        // Do not call DHCP, DNS, NAPT, or esp_netif APIs in the event callback.
+        portENTER_CRITICAL(&s_wifi_event_mux);
+        s_wifi_state_changed = true;
+        portEXIT_CRITICAL(&s_wifi_event_mux);
+    }
+}
+
+void service_wifi_state()
+{
+    bool changed = false;
+
+    portENTER_CRITICAL(&s_wifi_event_mux);
+    changed = s_wifi_state_changed;
+    s_wifi_state_changed = false;
+    portEXIT_CRITICAL(&s_wifi_event_mux);
+
+    if (!changed || s_usb_netif == nullptr) {
+        return;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!s_napt_enabled) {
+            const esp_err_t err = esp_netif_napt_enable(s_usb_netif);
+            if (err == ESP_OK) {
+                s_napt_enabled = true;
+                ESP_LOGI(TAG, "Wi-Fi upstream ready; USB IPv4 NAPT enabled");
+            } else {
+                ESP_LOGE(TAG, "USB NAPT enable failed: %s", esp_err_to_name(err));
+            }
+        }
+        set_usb_dhcp_dns(true);
+    } else {
+        if (s_napt_enabled) {
+            const esp_err_t err = esp_netif_napt_disable(s_usb_netif);
+            if (err == ESP_OK) {
+                s_napt_enabled = false;
+                ESP_LOGW(TAG, "Wi-Fi lost; USB internet forwarding paused");
+            } else {
+                ESP_LOGE(TAG, "USB NAPT disable failed: %s", esp_err_to_name(err));
+            }
+        }
+        set_usb_dhcp_dns(false);
     }
 }
 } // namespace
@@ -254,8 +326,13 @@ extern "C" void app_main(void)
 {
     initArduino();
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    // WiFi.mode() initializes Arduino's ESP-NETIF and default event-loop
+    // ownership. Do not initialize either subsystem a second time here.
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname("AVA");
+    WiFi.setAutoReconnect(true);
+    WiFi.persistent(false);
+    WiFi.onEvent(on_wifi_event);
 
     ESP_LOGI(TAG, "Installing native USB NCM device");
     const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
@@ -276,20 +353,16 @@ extern "C" void app_main(void)
 
     char ssid[33] = {};
     char password[65] = {};
-    if (!load_saved_wifi(ssid, sizeof(ssid), password, sizeof(password))) {
-        ESP_LOGE(TAG, "USB host LAN is up, but upstream Wi-Fi credentials are unavailable");
-        return;
+    if (load_saved_wifi(ssid, sizeof(ssid), password, sizeof(password))) {
+        ESP_LOGI(TAG, "Starting Wi-Fi STA using existing ava_wifi credentials");
+        WiFi.begin(ssid, password);
+    } else {
+        ESP_LOGW(TAG, "No saved Wi-Fi credentials; USB LAN and DHCP remain active");
     }
 
-    WiFi.onEvent(on_wifi_event);
-    WiFi.mode(WIFI_STA);
-    WiFi.setHostname("AVA");
-    WiFi.setAutoReconnect(true);
-    WiFi.persistent(false);
-    WiFi.begin(ssid, password);
-
-    ESP_LOGI(TAG, "Router active; waiting for saved Wi-Fi STA connection");
+    ESP_LOGI(TAG, "NCM service loop started");
     for (;;) {
-        delay(1000);
+        service_wifi_state();
+        delay(20);
     }
 }
